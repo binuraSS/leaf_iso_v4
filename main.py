@@ -1,6 +1,7 @@
 """
 Full pipeline with adaptive edge enhancement, multi-threshold mask selection,
-validation, quality scoring, fallback methods, and interactive refinement
+validation, quality scoring, fallback methods, interactive refinement,
+and hybrid color analysis
 """
 
 import argparse
@@ -21,6 +22,7 @@ from processing.validation import validate_leaf_isolation, get_validation_summar
 from processing.quality_score import calculate_quality_score, get_quality_grade
 from processing.background_subtraction import try_sam_with_fallback
 
+
 # Optional imports with fallback
 try:
     from processing.interactive_refinement import interactive_refinement
@@ -37,10 +39,20 @@ try:
 except ImportError:
     show_before_after = None
 
+# Import color analyzer
+try:
+    from processing.color_analyzer import HybridColorAnalyzer, analyze_leaf_color
+    COLOR_ANALYSIS_AVAILABLE = True
+except ImportError:
+    HybridColorAnalyzer = None
+    analyze_leaf_color = None
+    COLOR_ANALYSIS_AVAILABLE = False
+
 logger = get_logger()
 
 def display_result(cropped_isolated_leaf, validation_info=None, quality_score=None, 
-                   original_img=None, mask=None, show_comparison=False):
+                   original_img=None, mask=None, show_comparison=False,
+                   color_results=None, health_assessment=None):
     """
     Display the result in a window with optional overlays
     """
@@ -50,12 +62,36 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
     display_img = cropped_isolated_leaf.copy()
     
     # Add quality score overlay if available
+    y_offset = 30
     if quality_score is not None:
         grade, label = get_quality_grade(quality_score)
         text = f"Quality: {label} ({quality_score:.1%})"
-        cv2.putText(display_img, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 
+        cv2.putText(display_img, text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 
                    0.7, (0, 255, 0) if quality_score > 0.7 else (0, 165, 255) if quality_score > 0.4 else (0, 0, 255), 
                    2, cv2.LINE_AA)
+        y_offset += 30
+    
+    # Add health assessment overlay if available
+    if health_assessment and 'category' in health_assessment:
+        health_text = f"Health: {health_assessment['category']} ({health_assessment.get('health_score', 0):.1f}/100)"
+        # Color based on health
+        health_score = health_assessment.get('health_score', 0)
+        if health_score > 75:
+            color = (0, 255, 0)  # Green
+        elif health_score > 50:
+            color = (0, 255, 255)  # Yellow
+        else:
+            color = (0, 0, 255)  # Red
+        
+        cv2.putText(display_img, health_text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX,
+                   0.7, color, 2, cv2.LINE_AA)
+        y_offset += 30
+    
+    # Add analysis mode if available
+    if color_results and 'analysis_mode' in color_results:
+        mode_text = f"Color Mode: {color_results['analysis_mode'].upper()}"
+        cv2.putText(display_img, mode_text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX,
+                   0.5, (200, 200, 200), 1, cv2.LINE_AA)
     
     # Show comparison if requested and available
     if show_comparison and original_img is not None and mask is not None and show_before_after is not None:
@@ -94,6 +130,51 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
         grade, label = get_quality_grade(quality_score)
         logger.info(f"Quality Score: {quality_score:.1%} ({grade}) - {label}")
     
+    # Log color analysis results
+    if color_results:
+        logger.info("\n" + "="*50)
+        logger.info("COLOR ANALYSIS RESULTS:")
+        logger.info(f"  Mode: {color_results.get('analysis_mode', 'N/A')}")
+        logger.info(f"  Total Pixels: {color_results.get('total_pixels', 0):,}")
+        logger.info(f"  Samples Used: {color_results.get('samples_used', 0):,}")
+        logger.info(f"  Analysis Time: {color_results.get('analysis_time_ms', 0):.1f}ms")
+        
+        if 'statistics' in color_results:
+            stats = color_results['statistics']
+            mean = stats.get('mean', [0, 0, 0])
+            std = stats.get('std', [0, 0, 0])
+            logger.info(f"  Mean RGB: [{mean[0]:.0f}, {mean[1]:.0f}, {mean[2]:.0f}]")
+            logger.info(f"  Std RGB: [{std[0]:.0f}, {std[1]:.0f}, {std[2]:.0f}]")
+        
+        if 'dominant_colors' in color_results and color_results['dominant_colors']:
+            logger.info("  Dominant Colors:")
+            for i, color in enumerate(color_results['dominant_colors'][:3], 1):
+                rgb = color['rgb']
+                pct = color['percentage']
+                hex_color = color.get('hex', '#000000')
+                logger.info(f"    {i}. RGB{tuple(rgb)} - {pct:.1f}% - {hex_color}")
+        
+        if 'ratios' in color_results:
+            ratios = color_results['ratios']
+            logger.info("  Color Ratios:")
+            logger.info(f"    Green/Red: {ratios.get('green_red_ratio', 0):.2f}")
+            logger.info(f"    Chlorophyll Index: {ratios.get('chlorophyll_index', 0):.2f}")
+            logger.info(f"    Color Uniformity: {color_results.get('color_uniformity', 0)*100:.1f}%")
+    
+    if health_assessment:
+        logger.info("\n" + "="*50)
+        logger.info("HEALTH ASSESSMENT:")
+        logger.info(f"  Score: {health_assessment.get('health_score', 0):.1f}/100")
+        logger.info(f"  Category: {health_assessment.get('category', 'Unknown')}")
+        if 'indicators' in health_assessment:
+            for key, value in health_assessment['indicators'].items():
+                logger.info(f"  {key.replace('_', ' ').title()}: {value}")
+        if 'recommendations' in health_assessment and health_assessment['recommendations']:
+            logger.info("  Recommendations:")
+            for rec in health_assessment['recommendations']:
+                logger.info(f"    - {rec}")
+        logger.info("="*50)
+    
     logger.info("\n[LIVE] Rendering Phase 1 Asset window. Focus window and press ANY KEY to exit.")
     cv2.imshow(window_name, display_img)
     
@@ -102,9 +183,10 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
     cv2.destroyAllWindows()
 
 def run_phase1_isolation(image_path, validate=True, show_quality=True, 
-                         interactive=False, auto_tune=False, show_comparison=False):
+                         interactive=False, auto_tune=False, show_comparison=False,
+                         color_mode='hybrid', skip_color=False, show_health=False):
     """
-    Full pipeline with all improvements
+    Full pipeline with all improvements including hybrid color analysis
     """
     # Validate input
     if not os.path.exists(image_path):
@@ -225,9 +307,75 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
                     logger.warning(f"Quality scoring failed: {e}")
                     quality_score = None
         
-        # Display result
-        display_result(cropped_isolated_leaf, validation_info, quality_score, 
-                      img, mask_resized, show_comparison)
+        # -------------------------------------------------------------
+        # HYBRID COLOR ANALYSIS
+        # -------------------------------------------------------------
+        color_results = None
+        health_assessment = None
+        
+        if not skip_color and COLOR_ANALYSIS_AVAILABLE:
+            logger.info(f"Performing hybrid color analysis (mode: {color_mode})...")
+            with timer("Color analysis", logger):
+                try:
+                    # Initialize color analyzer with default config
+                    color_config = {
+                        'COLOR_ANALYSIS': {
+                            'mode': color_mode,
+                            'sample_ratio': 0.15,
+                            'min_pixels_for_clustering': 500,
+                            'max_clusters': 7,
+                            'min_clusters': 3,
+                            'adaptive_clustering': True,
+                            'color_space': 'RGB',
+                            'cache_results': True,
+                            'use_minibatch': True,
+                            'batch_size': 500
+                        }
+                    }
+                    
+                    color_analyzer = HybridColorAnalyzer(color_config)
+                    
+                    # Run analysis
+                    color_results = color_analyzer.analyze(
+                        img,  # Original image (BGR)
+                        mask_resized,
+                        return_visualization=show_comparison
+                    )
+                    
+                    # Check for errors
+                    if 'error' in color_results:
+                        logger.warning(f"Color analysis error: {color_results['error']}")
+                        color_results = None
+                    else:
+                        logger.info(f"Color analysis complete - Mode: {color_results.get('analysis_mode', 'unknown')}")
+                        
+                        # Get health assessment if requested
+                        if show_health or color_mode == 'detailed':
+                            health_assessment = color_analyzer.get_health_assessment(color_results)
+                            if 'error' not in health_assessment:
+                                logger.info(f"Health score: {health_assessment['health_score']:.1f}/100 - {health_assessment['category']}")
+                            else:
+                                health_assessment = None
+                
+                except Exception as e:
+                    logger.warning(f"Color analysis failed: {e}")
+                    color_results = None
+                    health_assessment = None
+        
+        elif not COLOR_ANALYSIS_AVAILABLE:
+            logger.warning("Color analysis module not available - install scikit-learn")
+        
+        # Display result with all information
+        display_result(
+            cropped_isolated_leaf, 
+            validation_info, 
+            quality_score, 
+            img, 
+            mask_resized, 
+            show_comparison,
+            color_results,
+            health_assessment
+        )
         
         logger.info("[LIVE] Pipeline execution terminated cleanly.")
         return True
@@ -248,8 +396,8 @@ if __name__ == "__main__":
         torch = None
     
     parser = argparse.ArgumentParser(
-        description="Full Leaf Isolation Pipeline with All Features",
-        epilog="Example: python main.py path/to/leaf.jpg --debug --interactive"
+        description="Full Leaf Isolation Pipeline with All Features + Color Analysis",
+        epilog="Example: python main.py path/to/leaf.jpg --debug --interactive --color-health"
     )
     parser.add_argument("image_path", type=str, help="Absolute or relative path to the image file")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
@@ -259,10 +407,20 @@ if __name__ == "__main__":
     parser.add_argument("--auto-tune", action="store_true", help="Auto-tune parameters")
     parser.add_argument("--compare", action="store_true", help="Show before/after comparison")
     
+    # Color analysis arguments
+    parser.add_argument("--color-mode", type=str, choices=['fast', 'hybrid', 'detailed'],
+                       default='hybrid', help="Color analysis mode (default: hybrid)")
+    parser.add_argument("--no-color", action="store_true", help="Skip color analysis")
+    parser.add_argument("--color-health", action="store_true", help="Generate health assessment")
+    
     args = parser.parse_args()
     
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
+    
+    # Check for color analysis dependencies
+    if not args.no_color and not COLOR_ANALYSIS_AVAILABLE:
+        logger.warning("Color analysis requires scikit-learn. Install with: pip install scikit-learn")
     
     success = run_phase1_isolation(
         image_path=args.image_path,
@@ -270,6 +428,9 @@ if __name__ == "__main__":
         show_quality=not args.no_quality,
         interactive=args.interactive,
         auto_tune=args.auto_tune,
-        show_comparison=args.compare
+        show_comparison=args.compare,
+        color_mode=args.color_mode,
+        skip_color=args.no_color,
+        show_health=args.color_health
     )
     sys.exit(0 if success else 1)
