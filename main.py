@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 from ultralytics import YOLO, SAM
 import logging
+import time  # <-- ADD THIS IMPORT
 
 from utils.logger import setup_logger, get_logger
 from utils.helpers import timer
@@ -22,6 +23,14 @@ from processing.validation import validate_leaf_isolation, get_validation_summar
 from processing.quality_score import calculate_quality_score, get_quality_grade
 from processing.background_subtraction import try_sam_with_fallback
 
+# Import UI module (REPLACE the old result_comparison import)
+try:
+    from ui.leaf_ui import LeafUI, show_before_after
+    UI_AVAILABLE = True
+except ImportError:
+    LeafUI = None
+    show_before_after = None
+    UI_AVAILABLE = False
 
 # Optional imports with fallback
 try:
@@ -34,11 +43,6 @@ try:
 except ImportError:
     tune_parameters = None
 
-try:
-    from processing.result_comparison import show_before_after
-except ImportError:
-    show_before_after = None
-
 # Import color analyzer
 try:
     from processing.color_analyzer import HybridColorAnalyzer, analyze_leaf_color
@@ -50,72 +54,15 @@ except ImportError:
 
 logger = get_logger()
 
-def display_result(cropped_isolated_leaf, validation_info=None, quality_score=None, 
-                   original_img=None, mask=None, show_comparison=False,
-                   color_results=None, health_assessment=None):
+
+# ============================================================
+# NEW FUNCTION: Log results (separated from display)
+# ============================================================
+def log_results(validation_info, quality_score, color_results, health_assessment):
     """
-    Display the result in a window with optional overlays
+    Log all results to console.
+    Separated from display logic for cleaner separation.
     """
-    window_name = "Phase 1 Asset Deployment Window"
-    
-    # Create a copy to display with overlay
-    display_img = cropped_isolated_leaf.copy()
-    
-    # Add quality score overlay if available
-    y_offset = 30
-    if quality_score is not None:
-        grade, label = get_quality_grade(quality_score)
-        text = f"Quality: {label} ({quality_score:.1%})"
-        cv2.putText(display_img, text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 
-                   0.7, (0, 255, 0) if quality_score > 0.7 else (0, 165, 255) if quality_score > 0.4 else (0, 0, 255), 
-                   2, cv2.LINE_AA)
-        y_offset += 30
-    
-    # Add health assessment overlay if available
-    if health_assessment and 'category' in health_assessment:
-        health_text = f"Health: {health_assessment['category']} ({health_assessment.get('health_score', 0):.1f}/100)"
-        # Color based on health
-        health_score = health_assessment.get('health_score', 0)
-        if health_score > 75:
-            color = (0, 255, 0)  # Green
-        elif health_score > 50:
-            color = (0, 255, 255)  # Yellow
-        else:
-            color = (0, 0, 255)  # Red
-        
-        cv2.putText(display_img, health_text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX,
-                   0.7, color, 2, cv2.LINE_AA)
-        y_offset += 30
-    
-    # Add analysis mode if available
-    if color_results and 'analysis_mode' in color_results:
-        mode_text = f"Color Mode: {color_results['analysis_mode'].upper()}"
-        cv2.putText(display_img, mode_text, (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX,
-                   0.5, (200, 200, 200), 1, cv2.LINE_AA)
-    
-    # Show comparison if requested and available
-    if show_comparison and original_img is not None and mask is not None and show_before_after is not None:
-        show_before_after(original_img, cropped_isolated_leaf, mask, quality_score)
-        return
-    
-    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-    
-    # Calculate desktop window display constraints
-    screen_max_width = 1000
-    screen_max_height = 700
-    ch, cw = display_img.shape[:2]
-    
-    # Avoid division by zero
-    if cw > 0 and ch > 0:
-        scaling_factor = min(screen_max_width / cw, screen_max_height / ch)
-        
-        if scaling_factor < 1.0:
-            cv2.resizeWindow(window_name, int(cw * scaling_factor), int(ch * scaling_factor))
-        else:
-            cv2.resizeWindow(window_name, min(cw, screen_max_width), min(ch, screen_max_height))
-    else:
-        cv2.resizeWindow(window_name, 800, 600)
-    
     # Log validation info
     if validation_info:
         summary, details = validation_info
@@ -126,6 +73,7 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
             logger.info(detail)
         logger.info("="*50)
     
+    # Log quality score
     if quality_score is not None:
         grade, label = get_quality_grade(quality_score)
         logger.info(f"Quality Score: {quality_score:.1%} ({grade}) - {label}")
@@ -161,6 +109,7 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
             logger.info(f"    Chlorophyll Index: {ratios.get('chlorophyll_index', 0):.2f}")
             logger.info(f"    Color Uniformity: {color_results.get('color_uniformity', 0)*100:.1f}%")
     
+    # Log health assessment
     if health_assessment:
         logger.info("\n" + "="*50)
         logger.info("HEALTH ASSESSMENT:")
@@ -174,20 +123,86 @@ def display_result(cropped_isolated_leaf, validation_info=None, quality_score=No
             for rec in health_assessment['recommendations']:
                 logger.info(f"    - {rec}")
         logger.info("="*50)
+
+
+# ============================================================
+# NEW FUNCTION: Display results using UI module
+# ============================================================
+def display_results(cropped_isolated_leaf, validation_info=None, quality_score=None, 
+                   original_img=None, mask=None, show_comparison=False,
+                   color_results=None, health_assessment=None, 
+                   processing_time=None, theme='dark',
+                   phase_results=None, mask_levels=None):
+    """
+    Display results using the new UI module.
+    """
+    # First, log all results to console
+    log_results(validation_info, quality_score, color_results, health_assessment)
     
-    logger.info("\n[LIVE] Rendering Phase 1 Asset window. Focus window and press ANY KEY to exit.")
-    cv2.imshow(window_name, display_img)
+    # Check if UI is available
+    if not UI_AVAILABLE:
+        # Fallback to simple OpenCV display
+        logger.warning("UI module not available. Using fallback display.")
+        cv2.imshow("Isolated Leaf", cropped_isolated_leaf)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+        return
     
-    # Wait for key press with timeout
-    key = cv2.waitKey(0)
-    cv2.destroyAllWindows()
+    # Use the new UI
+    try:
+        if show_comparison and original_img is not None and mask is not None:
+            # Show the full dashboard with comparison
+            show_before_after(
+                original_img, 
+                cropped_isolated_leaf, 
+                mask,
+                quality_score=quality_score,
+                color_results=color_results,
+                health_assessment=health_assessment,
+                processing_time=processing_time,
+                theme=theme,
+                phase_results=phase_results,
+                mask_levels=mask_levels
+            )
+        else:
+            # Show just the isolated leaf with a simple UI
+            ui = LeafUI(theme=theme)
+            
+            # Create a simple dashboard with just the isolated leaf
+            dashboard = ui.create_dashboard(
+                original_img if original_img is not None else cropped_isolated_leaf,
+                cropped_isolated_leaf,
+                mask if mask is not None else np.ones_like(cropped_isolated_leaf[:,:,0], dtype=np.uint8) * 255,
+                quality_score=quality_score,
+                color_results=color_results,
+                health_assessment=health_assessment,
+                processing_time=processing_time,
+                phase_results=phase_results,
+                mask_levels=mask_levels
+            )
+            
+            ui.show_dashboard(dashboard)
+            
+    except Exception as e:
+        logger.error(f"Error displaying with UI: {e}")
+        import traceback
+        traceback.print_exc()
+        # Fallback to simple display
+        cv2.imshow("Isolated Leaf", cropped_isolated_leaf)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+
 
 def run_phase1_isolation(image_path, validate=True, show_quality=True, 
                          interactive=False, auto_tune=False, show_comparison=False,
-                         color_mode='hybrid', skip_color=False, show_health=False):
+                         color_mode='hybrid', skip_color=False, show_health=False,
+                         theme='dark'):
     """
-    Full pipeline with all improvements including hybrid color analysis
+    Full pipeline with all improvements including hybrid color analysis.
     """
+    # Start timing
+    start_time = time.time()  # <-- ADD THIS
+    
     # Validate input
     if not os.path.exists(image_path):
         logger.error(f"File '{image_path}' does not exist.")
@@ -226,6 +241,7 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
         
         # Phase 1: Guided YOLO Scan
         logger.info("Phase 1: Running foreground scanning loops...")
+        yolo_success = False  # <-- ADD THIS for tracking
         with timer("YOLO inference", logger):
             try:
                 yolo_results = yolo_model.predict(source=enhanced_img, conf=0.25, verbose=False)[0]
@@ -237,11 +253,13 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
         if yolo_results.boxes is not None and len(yolo_results.boxes) > 0:
             logger.info(f"Found {len(yolo_results.boxes)} bounding box(es), selecting best...")
             best_box = select_best_box(yolo_results.boxes, screen_center, img.shape)
+            yolo_success = True  # <-- ADD THIS
         else:
             logger.warning("No bounding boxes found by YOLO")
         
         # Phase 2: Try SAM with fallback
         logger.info("Phase 2: Running segmentation with fallback...")
+        sam_succeeded = False  # <-- ADD THIS for tracking
         with timer("Segmentation", logger):
             # Use the new try_sam_with_fallback function
             mask_resized, sam_succeeded = try_sam_with_fallback(
@@ -265,6 +283,9 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
         # Isolate and crop the leaf (includes mask refinement)
         cropped_isolated_leaf = isolate_leaf(img, mask_resized)
         
+        # Track if refinement was applied
+        refinement_applied = False  # <-- ADD THIS
+        
         # Interactive refinement if requested
         if interactive and interactive_refinement is not None:
             logger.info("Starting interactive refinement...")
@@ -273,6 +294,7 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
                 mask_resized = refined_mask
                 # Re-isolate with refined mask
                 cropped_isolated_leaf = isolate_leaf(img, mask_resized)
+                refinement_applied = True  # <-- ADD THIS
                 logger.info("Interactive refinement applied")
         
         # Validate the result
@@ -365,8 +387,38 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
         elif not COLOR_ANALYSIS_AVAILABLE:
             logger.warning("Color analysis module not available - install scikit-learn")
         
-        # Display result with all information
-        display_result(
+        # ============================================================
+        # NEW: Collect phase results for UI
+        # ============================================================
+        phase_results = {
+            'yolo_status': 'Success' if yolo_success else 'No Box Found',
+            'sam_status': 'Success' if sam_succeeded else 'Fallback Used',
+            'mask_status': 'Extracted',
+            'edge_status': 'Applied',
+            'refinement_status': 'Applied' if refinement_applied else 'Skipped',
+            'total_time': time.time() - start_time
+        }
+        
+        # ============================================================
+        # NEW: Collect mask levels (if available)
+        # Note: You'll need to modify mask_extractor.py to return 
+        # intermediate thresholds. For now, this is a placeholder.
+        # ============================================================
+        mask_levels = {
+            'levels': [],  # Will be populated if mask_extractor returns them
+            'labels': [],
+            'best_threshold': '0.5',
+            'area_ratio': np.sum(mask_resized > 127) / (img.shape[0] * img.shape[1]) * 100
+        }
+        
+        # Calculate total processing time
+        processing_time = time.time() - start_time
+        logger.info(f"Total processing time: {processing_time:.2f} seconds")
+        
+        # ============================================================
+        # MODIFIED: Display result with all information
+        # ============================================================
+        display_results(
             cropped_isolated_leaf, 
             validation_info, 
             quality_score, 
@@ -374,7 +426,11 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
             mask_resized, 
             show_comparison,
             color_results,
-            health_assessment
+            health_assessment,
+            processing_time,
+            theme,
+            phase_results,
+            mask_levels
         )
         
         logger.info("[LIVE] Pipeline execution terminated cleanly.")
@@ -387,6 +443,7 @@ def run_phase1_isolation(image_path, validate=True, show_quality=True,
         except:
             pass
         return False
+
 
 if __name__ == "__main__":
     # Add torch import for tensor checking
@@ -413,6 +470,10 @@ if __name__ == "__main__":
     parser.add_argument("--no-color", action="store_true", help="Skip color analysis")
     parser.add_argument("--color-health", action="store_true", help="Generate health assessment")
     
+    # UI theme argument  # <-- ADD THIS
+    parser.add_argument("--theme", type=str, choices=['dark', 'light', 'nature'],
+                       default='dark', help="UI theme (default: dark)")
+    
     args = parser.parse_args()
     
     if args.debug:
@@ -421,6 +482,10 @@ if __name__ == "__main__":
     # Check for color analysis dependencies
     if not args.no_color and not COLOR_ANALYSIS_AVAILABLE:
         logger.warning("Color analysis requires scikit-learn. Install with: pip install scikit-learn")
+    
+    # Check for UI dependencies  # <-- ADD THIS
+    if args.compare and not UI_AVAILABLE:
+        logger.warning("UI module not available. Make sure ui/leaf_ui.py exists.")
     
     success = run_phase1_isolation(
         image_path=args.image_path,
@@ -431,6 +496,7 @@ if __name__ == "__main__":
         show_comparison=args.compare,
         color_mode=args.color_mode,
         skip_color=args.no_color,
-        show_health=args.color_health
+        show_health=args.color_health,
+        theme=args.theme  # <-- ADD THIS
     )
     sys.exit(0 if success else 1)
